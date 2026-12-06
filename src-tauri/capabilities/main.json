@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The local main window can finish a confirmed close and transfer user-selected library files.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-finish-window-close",
+    "allow-pick-library-file",
+    "allow-save-library-file"
+  ]
+}
