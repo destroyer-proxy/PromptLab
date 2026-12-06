@@ -40,7 +40,11 @@ _The library view shows categories on the left and search, tag filters, and sort
 
 If PromptLab reports that the runtime is unavailable, install the **Evergreen Standalone Installer (x64)** from [Microsoft’s WebView2 download page](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) and reopen PromptLab.
 
-The Windows binaries are unsigned. SmartScreen or an organization’s application policy may block them. Build and verification details are recorded in the [release notes](RELEASE_NOTES.md).
+The `v1.0.0` Windows binaries are unsigned. SmartScreen or an organization’s application policy may block them. Build and verification details are recorded in the [release notes](RELEASE_NOTES.md).
+
+### Code signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted and pending approval for upcoming Windows releases; `v1.0.0` remains unsigned). See [CODE_SIGNING.md](CODE_SIGNING.md) for the full code signing policy and verification instructions.
 
 | Platform        | Verification                                                                                                                                                |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |

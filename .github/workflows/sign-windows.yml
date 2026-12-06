@@ -1,0 +1,241 @@
+name: Sign Windows Release (SignPath)
+
+on:
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: 'SignPath signing policy slug'
+        required: true
+        default: 'test-signing'
+        type: choice
+        options:
+          - test-signing
+          - release-signing
+
+permissions:
+  contents: read
+
+jobs:
+  build-app:
+    name: 1. Build Unsigned Windows App
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.upload-unsigned-app.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - name: Install Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+      - name: Select Rust toolchain
+        run: rustup override set 1.100.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-windows-x64-1.100.0-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm test
+      - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - name: Build Windows x64 executable without bundling
+        run: npm run tauri build -- --target x86_64-pc-windows-msvc --no-bundle -- --locked
+      - name: Stage unsigned executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'src-tauri/target/x86_64-pc-windows-msvc/release/promptlab.exe'
+          if (-not (Test-Path $exe)) {
+            throw "Expected executable not found: $exe"
+          }
+          New-Item -ItemType Directory -Force -Path unsigned-app | Out-Null
+          Copy-Item -Path $exe -Destination unsigned-app/promptlab.exe
+      - name: Upload unsigned executable for SignPath
+        id: upload-unsigned-app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promptlab-windows-x64-app-unsigned
+          path: unsigned-app/promptlab.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  sign-app:
+    name: 2. Sign Windows App (${{ inputs.signing_policy }})
+    needs: build-app
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - name: Validate SignPath configuration
+        shell: pwsh
+        env:
+          HAS_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          if ($env:HAS_API_TOKEN -ne 'true') {
+            throw 'Missing GitHub Actions secret SIGNPATH_API_TOKEN. Configure it after SignPath Foundation approval.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:ORG_ID)) {
+            throw 'Missing GitHub Actions variable SIGNPATH_ORGANIZATION_ID. Configure it after SignPath Foundation approval.'
+          }
+      - name: Submit executable signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'promptlab' }}
+          signing-policy-slug: ${{ inputs.signing_policy }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APP_ARTIFACT_CONFIGURATION_SLUG || vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'windows-release' }}
+          github-artifact-id: ${{ needs.build-app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-app
+      - name: Verify signed executable
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ inputs.signing_policy }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Get-ChildItem -Path signed-app -Recurse -Filter 'promptlab.exe' | Select-Object -First 1
+          if ($null -eq $file) {
+            throw 'Signed promptlab.exe was not returned in signed-app/.'
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+          Write-Host "$($file.Name): Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+          if ($null -eq $sig.SignerCertificate) {
+            throw "Executable is not signed: $($file.Name)"
+          }
+          if ($env:SIGNING_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+            throw "Release signature validation failed for $($file.Name): $($sig.Status) ($($sig.StatusMessage))"
+          }
+          if ($file.DirectoryName -ne (Resolve-Path signed-app).Path) {
+            Copy-Item -Path $file.FullName -Destination signed-app/promptlab.exe -Force
+          }
+      - name: Upload signed executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promptlab-windows-x64-app-signed
+          path: signed-app/promptlab.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  bundle-installer:
+    name: 3. Bundle NSIS Installer with Signed App
+    needs: sign-app
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - run: npm ci
+      - name: Download signed executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: promptlab-windows-x64-app-signed
+          path: src-tauri/target/x86_64-pc-windows-msvc/release
+      - name: Bundle NSIS installer without patching signed executable
+        run: npm run tauri bundle -- --target x86_64-pc-windows-msvc --bundles nsis --no-sign --no-binary-patching
+      - name: Verify executable signature remained intact and stage installer
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ inputs.signing_policy }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'src-tauri/target/x86_64-pc-windows-msvc/release/promptlab.exe'
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($null -eq $sig.SignerCertificate) {
+            throw 'Signed promptlab.exe lost its signature during NSIS bundling.'
+          }
+          if ($env:SIGNING_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+            throw "Signed promptlab.exe signature became invalid after bundling: $($sig.Status)"
+          }
+          $installers = Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe'
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer, found $($installers.Count)."
+          }
+          New-Item -ItemType Directory -Force -Path unsigned-installer | Out-Null
+          Copy-Item -Path $installers[0].FullName -Destination unsigned-installer/
+      - name: Upload unsigned NSIS installer for SignPath
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promptlab-windows-x64-installer-unsigned
+          path: unsigned-installer/*-setup.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  sign-installer:
+    name: 4. Sign NSIS Installer & Finalize (${{ inputs.signing_policy }})
+    needs: bundle-installer
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - name: Submit NSIS installer signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'promptlab' }}
+          signing-policy-slug: ${{ inputs.signing_policy }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG || vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'windows-release' }}
+          github-artifact-id: ${{ needs.bundle-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-installer
+      - name: Download signed executable for final package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: promptlab-windows-x64-app-signed
+          path: signed-release
+      - name: Verify both Authenticode signatures and compute SHA-256 checksums
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ inputs.signing_policy }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem -Path signed-installer -Recurse -Filter '*-setup.exe' | Select-Object -First 1
+          if ($null -eq $installer) {
+            throw 'Signed NSIS installer was not returned in signed-installer/.'
+          }
+          Copy-Item -Path $installer.FullName -Destination (Join-Path 'signed-release' $installer.Name) -Force
+          $files = Get-ChildItem -Path signed-release -Filter '*.exe' | Sort-Object Name
+          if ($files.Count -ne 2) {
+            throw "Expected 2 signed .exe files (app + installer), found $($files.Count)."
+          }
+          $checksumLines = @()
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host "$($file.Name): Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($null -eq $sig.SignerCertificate) {
+              throw "File is not signed: $($file.Name)"
+            }
+            if ($env:SIGNING_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+              throw "Release signature validation failed for $($file.Name): $($sig.Status) ($($sig.StatusMessage))"
+            }
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($file.Name)"
+          }
+          Set-Content -Path 'signed-release/SHA256SUMS.txt' -Value $checksumLines -Encoding ascii
+      - name: Upload verified signed Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promptlab-windows-x64-${{ inputs.signing_policy }}
+          path: signed-release/
+          retention-days: 30
+          if-no-files-found: error

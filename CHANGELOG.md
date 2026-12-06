@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 (unreleased)
+
+- Prepare a Windows release for code signing. Application behavior is unchanged.
+- Add SignPath Foundation code signing policy (`CODE_SIGNING.md`) and GitHub Actions Windows signing workflow (`.github/workflows/sign-windows.yml`).
+
 ## 1.0.0
 
 - Add in-app shortcut help and keyboard controls for creating prompts, focusing search, and saving.
